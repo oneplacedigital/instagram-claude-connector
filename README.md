@@ -1,0 +1,79 @@
+# Instagram + Claude connector
+
+Run your own Instagram account from Claude: ask for your insights, reply to comments, and schedule reels, carousels and stories by chatting.
+
+It runs on **your own free Cloudflare account**. Your Instagram token never leaves it. No monthly tool, no third-party server.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/oneplacedigital/instagram-claude-connector)
+
+## What you can ask Claude after setup
+
+- "Show my last 10 posts and tell me which one did best, and why."
+- "Schedule this reel for 8 PM tomorrow with this caption and a first comment."
+- "Read the comments on my latest reel and draft replies."
+- "How did my reach change this week compared with last week?"
+
+## Setup: 4 steps, about 15 minutes
+
+You need three free accounts: **Instagram** (Business or Creator), **Cloudflare**, and **GitHub**. Claude needs a plan that allows custom connectors.
+
+### 1. Get your Instagram token (about 8 minutes)
+
+1. Go to [developers.facebook.com](https://developers.facebook.com) → **My Apps** → **Create app**.
+2. Add the **Instagram** product and open **API setup with Instagram login**.
+3. Under **Generate access tokens**, add your Instagram account and click **Generate token**.
+4. Copy the token (it usually starts with `IGAA`). Keep it private, like a password.
+
+Your app can stay in development mode. You are only connecting your own account.
+
+### 2. Click **Deploy to Cloudflare** (about 3 minutes)
+
+Click the button at the top of this page, sign in to Cloudflare and GitHub when asked, and click **Deploy**. Cloudflare copies this code into your own account and creates the storage it needs.
+
+### 3. Open your setup page and paste the token (1 minute)
+
+When the deploy finishes, open your worker's address and add `/setup`:
+
+```
+https://instagram-claude-connector.<your-name>.workers.dev/setup
+```
+
+Paste your token and click **Connect**. The page checks the token with Instagram and shows **your private Claude link**. Copy it now: it is shown only once.
+
+### 4. Add the link in Claude (1 minute)
+
+Claude → **Settings** → **Connectors** → **Add custom connector** → name it `Instagram` → paste the link → **Add**.
+
+Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best."*
+
+## Is this safe?
+
+- **Your token stays with you.** It is stored in your own Cloudflare account. The code only talks to `graph.instagram.com`. You can read all of it in [`src/index.js`](src/index.js): it is one file.
+- **Your Claude link is a password.** Anyone who has it can post to your account. Do not share it or show it in a screen recording.
+- **You stay in control.** The connector tells Claude to confirm captions, replies and times with you before anything goes live.
+- **To disconnect:** delete the `cfg` key in your worker's KV storage (Cloudflare → Storage & Databases → KV), or delete the worker. To revoke the token itself, remove the app in Instagram → Settings → Website permissions → Apps and websites.
+
+## Good to know
+
+- **Time zone:** times without a zone are read as India time. Change `TZ_OFFSET_MINUTES` in the worker's settings (for example `0` for UK winter time).
+- **File size:** the built-in media host takes files up to 25 MB and keeps them 30 days. For bigger videos, give Claude a public link to the file instead.
+- **Token life:** Instagram tokens last 60 days. The worker refreshes yours automatically every week.
+- **Not included:** automatic DMs to people who comment a keyword. Meta may require app review before an app can message the public, so it is left out of this simple version.
+- **Story stickers** (polls, links, questions) cannot be added through Instagram's API.
+- **Free plan limits:** Cloudflare's free plan is enough for one account's normal posting.
+
+## Tools Claude gets
+
+`ig_profile` · `ig_media_list` · `ig_media_insights` · `ig_account_insights` · `ig_audience` · `ig_comments` · `ig_reply_comment` · `ig_comment` · `media_upload` · `schedule_post` · `list_scheduled` · `cancel_scheduled` · `ig_publish_now` · `ig_publish_container` · `connector_status`
+
+## For developers
+
+```
+npm install
+npm test        # offline tests with a fake Instagram API
+npm run deploy  # deploy with Wrangler
+```
+
+This project is not affiliated with Instagram, Meta, Anthropic or Cloudflare. You are responsible for following Instagram's platform terms on your own account.
+
+Made by [OnePlace Digital Academy](https://oneplacedigital.com), Nashik. MIT licence.
