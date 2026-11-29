@@ -24,7 +24,7 @@ You need three free accounts: **Instagram** (Business or Creator), **Cloudflare*
 3. **Step 1 (Configure your app):** click **Create new configuration** → **Create from template**.
 4. **Step 2 (Generate access tokens):** click **Add account** → choose **Instagram Tester** → type your Instagram username → **Add**.
 5. On your phone: Instagram → profile → ☰ → **Website permissions** → **Apps and websites** → **Tester invites** → **Accept**.
-6. Back in step 2, click **Generate token** next to your account and copy it. It starts with `IGAA` or `EAA`; both work. Keep it private, like a password.
+6. Back in step 2, click **Generate token** next to your account and copy it. It starts with `IGAA` or `EA` (EAA, EAG...); both work. Also note the long number under your username (your Instagram account ID, it starts with 1784): the setup page may ask for it. Keep it private, like a password.
 
 Your app can stay in development mode. You are only connecting your own account.
 

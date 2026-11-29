@@ -18,7 +18,7 @@ const GRAPH = 'https://graph.instagram.com';     // tokens starting with IG (Ins
 const FB_GRAPH = 'https://graph.facebook.com';   // tokens starting with EAA (Unified / Facebook login)
 const VERSION = 'v25.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER = { name: 'instagram-claude-connector', version: '3.1.0' };
+const SERVER = { name: 'instagram-claude-connector', version: '3.2.0' };
 
 // ---------------------------------------------------------------- helpers
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
@@ -36,7 +36,7 @@ function safeEqual(a, b) {
 }
 
 const hostFor = (token) => (/^IG/.test(token) ? GRAPH : FB_GRAPH);
-const kindOf = (token) => (/^IG/.test(token) ? 'Instagram (IG...)' : /^EAA/.test(token) ? 'Facebook (EAA...)' : `unknown (starts with ${String(token).slice(0, 3)}...)`);
+const kindOf = (token) => (/^IG/.test(token) ? 'Instagram (IG...)' : /^EA/.test(token) ? `Facebook (${String(token).slice(0, 3)}...)` : `unknown (starts with ${String(token).slice(0, 3)}...)`);
 
 async function igRaw(token, path, { method = 'GET', params = {}, host } = {}) {
   const url = new URL(`${host || hostFor(token)}/${VERSION}/${String(path).replace(/^\//, '')}`);
@@ -362,6 +362,8 @@ const setupForm = (error) => html(`<h1>Connect Instagram to Claude</h1><p class=
 <div class="card"><form method="post" action="/setup" autocomplete="off">
 <label for="t">Paste your Instagram access token</label>
 <textarea id="t" name="token" rows="4" required placeholder="IGAA... or EAA..." spellcheck="false"></textarea>
+<label for="i" style="margin-top:14px">Instagram account ID <span class="muted" style="font-weight:400">(only needed if asked)</span></label>
+<input id="i" name="ig_id" inputmode="numeric" placeholder="1784..." autocomplete="off">
 <p class="muted">From Meta for Developers: your app &rarr; Use cases &rarr; Instagram API &rarr; API setup &rarr; step 2 Generate access tokens &rarr; Generate token. Tokens starting with IGAA or EAA both work.</p>
 ${error ? `<div class="err">${esc(error)}</div>` : ''}
 <button type="submit">Connect</button></form></div>`);
@@ -378,27 +380,38 @@ const setupLocked = (c) => html(`<h1>Already set up</h1><div class="card"><p>Thi
 // Find the Instagram professional account behind a token.
 // IG... tokens: graph.instagram.com/me. EAA... tokens (Meta's newer Unified login): graph.facebook.com,
 // via the Facebook Page link, else via the token's own granted Instagram account ids.
-async function whoAmI(token) {
+async function whoAmI(token, igId) {
   if (/^IG/.test(token)) {
     const w = await igRaw(token, 'me', { host: GRAPH, params: { fields: 'user_id,username,account_type' } });
     return { host: GRAPH, user_id: w.user_id || w.id, username: w.username };
   }
   const H = { host: FB_GRAPH };
-  const igIds = [];
-  try {
-    const pages = await igRaw(token, 'me/accounts', { ...H, params: { fields: 'instagram_business_account{id,username}', limit: 100 } });
-    for (const pg of pages.data || []) if (pg.instagram_business_account) return { host: FB_GRAPH, user_id: pg.instagram_business_account.id, username: pg.instagram_business_account.username };
-  } catch { /* system-user tokens may have no pages: try the next route */ }
-  try {
-    const dbg = await igRaw(token, 'debug_token', { ...H, params: { input_token: token } });
-    for (const g of (dbg.data && dbg.data.granular_scopes) || []) if (/^instagram_/.test(g.scope)) for (const id of g.target_ids || []) if (!igIds.includes(id)) igIds.push(id);
-  } catch { /* fall through */ }
-  for (const id of igIds) {
-    try { const a = await igRaw(token, id, { ...H, params: { fields: 'id,username' } }); if (a.username) return { host: FB_GRAPH, user_id: a.id, username: a.username }; } catch { /* next */ }
+  const found = (a) => ({ host: FB_GRAPH, user_id: String(a.id), username: a.username });
+  const tryGet = async (path, params) => { try { return await igRaw(token, path, { ...H, params }); } catch { return null; } };
+  // 0. The user typed the Instagram account id shown in the Meta app (most reliable for system-user tokens).
+  if (igId) {
+    const a = await igRaw(token, igId, { ...H, params: { fields: 'id,username' } });
+    if (a.username) return found(a);
   }
-  // Last check, so the error message is Meta's own.
-  await igRaw(token, 'me', { ...H, params: { fields: 'id' } });
-  throw new Error('The token works, but no Instagram professional account is attached to it. In the Meta app, add your Instagram account in step 2 and generate the token again.');
+  // 1. Token tied straight to the Instagram account.
+  const meIg = await tryGet('me', { fields: 'id,username' });
+  if (meIg && meIg.username) return found(meIg);
+  // 2. Facebook Page -> linked Instagram account.
+  const pages = await tryGet('me/accounts', { fields: 'instagram_business_account{id,username}', limit: 100 });
+  for (const pg of (pages && pages.data) || []) if (pg.instagram_business_account) return found(pg.instagram_business_account);
+  // 3. Instagram account ids granted to this token.
+  const ids = [];
+  const dbg = await tryGet('debug_token', { input_token: token });
+  for (const g of (dbg && dbg.data && dbg.data.granular_scopes) || []) if (/^instagram_/.test(g.scope)) for (const id of g.target_ids || []) if (!ids.includes(id)) ids.push(id);
+  // 4. Business portfolio -> its Instagram accounts.
+  const biz = await tryGet('me/businesses', { fields: 'id', limit: 25 });
+  for (const b of (biz && biz.data) || []) for (const edge of ['owned_instagram_accounts', 'instagram_accounts']) {
+    const l = await tryGet(`${b.id}/${edge}`, { fields: 'id,username', limit: 25 });
+    for (const a of (l && l.data) || []) if (a.username) return found(a); else if (a.id && !ids.includes(a.id)) ids.push(a.id);
+  }
+  for (const id of ids) { const a = await tryGet(id, { fields: 'id,username' }); if (a && a.username) return found(a); }
+  await igRaw(token, 'me', { ...H, params: { fields: 'id' } }); // surfaces Meta's own error if the token itself is bad
+  throw new Error('The token works, but the connector could not find your Instagram account by itself. Paste your Instagram account ID in the second box: it is the long number under your username in the Meta app, step 2 (it starts with 1784).');
 }
 
 async function setup(request, env, base) {
@@ -407,9 +420,10 @@ async function setup(request, env, base) {
   if (request.method !== 'POST') return setupForm();
   const form = await request.formData().catch(() => null);
   const token = String((form && form.get('token')) || '').replace(/\s+/g, '');
-  if (!/^[A-Za-z0-9_\-.|]{40,1200}$/.test(token)) return setupForm('That does not look like an Instagram access token. Copy the whole token (it starts with IGAA or EAA) and try again.');
+  if (!/^[A-Za-z0-9_\-.|]{40,1200}$/.test(token)) return setupForm('That does not look like an Instagram access token. Copy the whole token (it starts with IGAA or EA) and try again.');
   let who;
-  try { who = await whoAmI(token); }
+  const igId = String((form && form.get('ig_id')) || '').replace(/\D/g, '') || undefined;
+  try { who = await whoAmI(token, igId); }
   catch (e) { return setupForm(`Instagram did not accept this token (type detected: ${kindOf(token)}): ${e.message}`); }
   if (await cfg(env)) return setupLocked(await cfg(env)); // someone finished setup while we were checking
   const saved = { token, host: who.host, user_id: String(who.user_id), username: who.username, mcp: rand(48), setup_at: Date.now() };
