@@ -17,12 +17,14 @@ It runs on **your own free Cloudflare account**. Your Instagram token never leav
 
 You need three free accounts: **Instagram** (Business or Creator), **Cloudflare**, and **GitHub**. Claude needs a plan that allows custom connectors.
 
-### 1. Get your Instagram token (about 8 minutes)
+### 1. Get your Instagram token (about 10 minutes)
 
-1. Go to [developers.facebook.com](https://developers.facebook.com) → **My Apps** → **Create app**.
-2. Add the **Instagram** product and open **API setup with Instagram login**.
-3. Under **Generate access tokens**, add your Instagram account and click **Generate token**.
-4. Copy the token (it usually starts with `IGAA`). Keep it private, like a password.
+1. Go to [developers.facebook.com](https://developers.facebook.com) → **My Apps** → **Create app**. Pick the use case **Manage messaging & content on Instagram** and finish the form.
+2. Open **Use cases** → **Instagram API** → **API setup**. If Meta asks for a business portfolio, click **+ Business portfolio** and connect yours.
+3. **Step 1 (Configure your app):** click **Create new configuration** → **Create from template**.
+4. **Step 2 (Generate access tokens):** click **Add account** → choose **Instagram Tester** → type your Instagram username → **Add**.
+5. On your phone: Instagram → profile → ☰ → **Website permissions** → **Apps and websites** → **Tester invites** → **Accept**.
+6. Back in step 2, click **Generate token** next to your account and copy it. It starts with `IGAA` or `EAA`; both work. Keep it private, like a password.
 
 Your app can stay in development mode. You are only connecting your own account.
 
@@ -48,7 +50,7 @@ Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best.
 
 ## Is this safe?
 
-- **Your token stays with you.** It is stored in your own Cloudflare account. The code only talks to `graph.instagram.com`. You can read all of it in [`src/index.js`](src/index.js): it is one file.
+- **Your token stays with you.** It is stored in your own Cloudflare account. The code only talks to Meta's own `graph.instagram.com` and `graph.facebook.com`. You can read all of it in [`src/index.js`](src/index.js): it is one file.
 - **Your Claude link is a password.** Anyone who has it can post to your account. Do not share it or show it in a screen recording.
 - **You stay in control.** The connector tells Claude to confirm captions, replies and times with you before anything goes live.
 - **To disconnect:** delete the `cfg` key in your worker's KV storage (Cloudflare → Storage & Databases → KV), or delete the worker. To revoke the token itself, remove the app in Instagram → Settings → Website permissions → Apps and websites.
@@ -57,7 +59,7 @@ Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best.
 
 - **Time zone:** times without a zone are read as India time. Change `TZ_OFFSET_MINUTES` in the worker's settings (for example `0` for UK winter time).
 - **File size:** the built-in media host takes files up to 25 MB and keeps them 30 days. For bigger videos, give Claude a public link to the file instead.
-- **Token life:** Instagram tokens last 60 days. The worker refreshes yours automatically every week.
+- **Token life:** `IGAA` tokens last 60 days and the worker refreshes them every week. `EAA` tokens from Meta's newer setup do not expire.
 - **Not included:** automatic DMs to people who comment a keyword. Meta may require app review before an app can message the public, so it is left out of this simple version.
 - **Story stickers** (polls, links, questions) cannot be added through Instagram's API.
 - **Free plan limits:** Cloudflare's free plan is enough for one account's normal posting.

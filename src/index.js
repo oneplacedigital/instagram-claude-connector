@@ -3,7 +3,8 @@
  * By OnePlace Digital Academy. MIT licence.
  *
  * You deploy this to YOUR Cloudflare account and paste YOUR Instagram token on YOUR /setup page.
- * Nothing is sent to OnePlace or anyone else: the only outside service this code talks to is graph.instagram.com.
+ * Nothing is sent to OnePlace or anyone else: the only outside services this code talks to are Meta's
+ * graph.instagram.com (IGAA tokens) and graph.facebook.com (EAA tokens from Meta's newer "Unified login" setup).
  *
  * Routes
  *   GET/POST /setup          One-time setup page: paste your Instagram token, get your private Claude link
@@ -13,10 +14,11 @@
  *   GET      /               Health check
  */
 
-const GRAPH = 'https://graph.instagram.com';
+const GRAPH = 'https://graph.instagram.com';     // tokens starting with IG (Instagram login)
+const FB_GRAPH = 'https://graph.facebook.com';   // tokens starting with EAA (Unified / Facebook login)
 const VERSION = 'v25.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER = { name: 'instagram-claude-connector', version: '3.0.0' };
+const SERVER = { name: 'instagram-claude-connector', version: '3.1.0' };
 
 // ---------------------------------------------------------------- helpers
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
@@ -33,8 +35,11 @@ function safeEqual(a, b) {
   return d === 0;
 }
 
-async function igRaw(token, path, { method = 'GET', params = {} } = {}) {
-  const url = new URL(`${GRAPH}/${VERSION}/${String(path).replace(/^\//, '')}`);
+const hostFor = (token) => (/^IG/.test(token) ? GRAPH : FB_GRAPH);
+const kindOf = (token) => (/^IG/.test(token) ? 'Instagram (IG...)' : /^EAA/.test(token) ? 'Facebook (EAA...)' : `unknown (starts with ${String(token).slice(0, 3)}...)`);
+
+async function igRaw(token, path, { method = 'GET', params = {}, host } = {}) {
+  const url = new URL(`${host || hostFor(token)}/${VERSION}/${String(path).replace(/^\//, '')}`);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
   url.searchParams.set('access_token', token);
   const r = await fetch(url.toString(), { method });
@@ -50,7 +55,7 @@ async function igRaw(token, path, { method = 'GET', params = {} } = {}) {
 async function ig(env, path, opts) {
   const c = await cfg(env);
   if (!c) throw new Error('Not set up yet. Open /setup on your worker and paste your Instagram token.');
-  return igRaw(c.token, path, opts);
+  return igRaw(c.token, path, { ...opts, host: c.host });
 }
 async function me(env) { return (await cfg(env)).user_id; }
 
@@ -213,6 +218,7 @@ async function runScheduler(env, now = Date.now()) {
 async function refreshToken(env, force = false) {
   const c = await cfg(env);
   if (!c) return { skipped: 'not set up' };
+  if (c.host === FB_GRAPH) return { skipped: 'Facebook (EAA) token from Unified login: system-user tokens do not expire, nothing to refresh' };
   if (!force && Date.now() - (c.refreshed_at || c.setup_at || 0) < 7 * 864e5) return { skipped: 'refreshed within 7 days' };
   const r = await fetch(`${GRAPH}/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(c.token)}`);
   const d = await r.json().catch(() => ({}));
@@ -229,7 +235,11 @@ const arr = (d) => ({ type: 'array', items: { type: 'string' }, description: d }
 
 const TOOLS = [
   { name: 'ig_profile', description: 'Your account: username, followers, following, post count, bio.', inputSchema: S({}),
-    run: (env) => ig(env, 'me', { params: { fields: 'user_id,username,name,account_type,followers_count,follows_count,media_count,biography,website' } }) },
+    run: async (env) => {
+      const c = await cfg(env);
+      if (c && c.host === FB_GRAPH) return ig(env, c.user_id, { params: { fields: 'id,username,name,followers_count,follows_count,media_count,biography,website' } });
+      return ig(env, 'me', { params: { fields: 'user_id,username,name,account_type,followers_count,follows_count,media_count,biography,website' } });
+    } },
 
   { name: 'ig_media_list', description: 'Your recent posts, reels and carousels with caption, type, link, likes, comments and time. Page with "after".',
     inputSchema: S({ limit: num('Max 50, default 25'), after: str('Paging cursor') }),
@@ -300,7 +310,7 @@ const TOOLS = [
   { name: 'connector_status', description: 'Health check: connected account, when the token was last refreshed, how many posts are scheduled, last scheduler error.', inputSchema: S({}),
     run: async (env) => {
       const c = await cfg(env);
-      return { connected_account: c && `@${c.username}`, setup_at: c && new Date(c.setup_at).toISOString(), token_refreshed_at: c && c.refreshed_at ? new Date(c.refreshed_at).toISOString() : 'not yet (auto-refresh runs weekly)',
+      return { connected_account: c && `@${c.username}`, token_type: c && kindOf(c.token), setup_at: c && new Date(c.setup_at).toISOString(), token_refreshed_at: c && c.refreshed_at ? new Date(c.refreshed_at).toISOString() : 'not yet (auto-refresh runs weekly)',
         scheduled_waiting: (await schedList(env)).filter((j) => ['queued', 'processing'].includes(j.state)).length, last_error: await env.KV.get('last_error'), version: SERVER.version };
     } },
 ];
@@ -351,8 +361,8 @@ button{font:600 17px system-ui;background:#111;color:#fff;border:0;border-radius
 const setupForm = (error) => html(`<h1>Connect Instagram to Claude</h1><p class="muted">Step 3 of 4. This page is on your own Cloudflare account. Your token is saved only in your own worker's storage.</p>
 <div class="card"><form method="post" action="/setup" autocomplete="off">
 <label for="t">Paste your Instagram access token</label>
-<textarea id="t" name="token" rows="4" required placeholder="IGAA..." spellcheck="false"></textarea>
-<p class="muted">From Meta for Developers: your app &rarr; Instagram &rarr; API setup with Instagram login &rarr; Generate token.</p>
+<textarea id="t" name="token" rows="4" required placeholder="IGAA... or EAA..." spellcheck="false"></textarea>
+<p class="muted">From Meta for Developers: your app &rarr; Use cases &rarr; Instagram API &rarr; API setup &rarr; step 2 Generate access tokens &rarr; Generate token. Tokens starting with IGAA or EAA both work.</p>
 ${error ? `<div class="err">${esc(error)}</div>` : ''}
 <button type="submit">Connect</button></form></div>`);
 
@@ -365,18 +375,44 @@ const setupDone = (base, c) => html(`<h1><span class="ok">Connected</span> to @$
 const setupLocked = (c) => html(`<h1>Already set up</h1><div class="card"><p>This connector is linked to <b>@${esc(c.username)}</b>. For safety the private link is not shown again.</p>
 <p class="muted">Lost the link, or want to connect a different account? In Cloudflare: Storage &amp; Databases &rarr; KV &rarr; this worker's namespace &rarr; delete the key <b>cfg</b>, then reload this page.</p></div>`);
 
+// Find the Instagram professional account behind a token.
+// IG... tokens: graph.instagram.com/me. EAA... tokens (Meta's newer Unified login): graph.facebook.com,
+// via the Facebook Page link, else via the token's own granted Instagram account ids.
+async function whoAmI(token) {
+  if (/^IG/.test(token)) {
+    const w = await igRaw(token, 'me', { host: GRAPH, params: { fields: 'user_id,username,account_type' } });
+    return { host: GRAPH, user_id: w.user_id || w.id, username: w.username };
+  }
+  const H = { host: FB_GRAPH };
+  const igIds = [];
+  try {
+    const pages = await igRaw(token, 'me/accounts', { ...H, params: { fields: 'instagram_business_account{id,username}', limit: 100 } });
+    for (const pg of pages.data || []) if (pg.instagram_business_account) return { host: FB_GRAPH, user_id: pg.instagram_business_account.id, username: pg.instagram_business_account.username };
+  } catch { /* system-user tokens may have no pages: try the next route */ }
+  try {
+    const dbg = await igRaw(token, 'debug_token', { ...H, params: { input_token: token } });
+    for (const g of (dbg.data && dbg.data.granular_scopes) || []) if (/^instagram_/.test(g.scope)) for (const id of g.target_ids || []) if (!igIds.includes(id)) igIds.push(id);
+  } catch { /* fall through */ }
+  for (const id of igIds) {
+    try { const a = await igRaw(token, id, { ...H, params: { fields: 'id,username' } }); if (a.username) return { host: FB_GRAPH, user_id: a.id, username: a.username }; } catch { /* next */ }
+  }
+  // Last check, so the error message is Meta's own.
+  await igRaw(token, 'me', { ...H, params: { fields: 'id' } });
+  throw new Error('The token works, but no Instagram professional account is attached to it. In the Meta app, add your Instagram account in step 2 and generate the token again.');
+}
+
 async function setup(request, env, base) {
   const c = await cfg(env);
   if (c) return setupLocked(c);
   if (request.method !== 'POST') return setupForm();
   const form = await request.formData().catch(() => null);
   const token = String((form && form.get('token')) || '').replace(/\s+/g, '');
-  if (!/^[A-Za-z0-9_\-.|]{40,600}$/.test(token)) return setupForm('That does not look like an Instagram access token. Copy the whole token (it usually starts with IGAA) and try again.');
+  if (!/^[A-Za-z0-9_\-.|]{40,1200}$/.test(token)) return setupForm('That does not look like an Instagram access token. Copy the whole token (it starts with IGAA or EAA) and try again.');
   let who;
-  try { who = await igRaw(token, 'me', { params: { fields: 'user_id,username,account_type' } }); }
-  catch (e) { return setupForm(`Instagram did not accept this token: ${e.message}`); }
+  try { who = await whoAmI(token); }
+  catch (e) { return setupForm(`Instagram did not accept this token (type detected: ${kindOf(token)}): ${e.message}`); }
   if (await cfg(env)) return setupLocked(await cfg(env)); // someone finished setup while we were checking
-  const saved = { token, user_id: String(who.user_id || who.id), username: who.username, mcp: rand(48), setup_at: Date.now() };
+  const saved = { token, host: who.host, user_id: String(who.user_id), username: who.username, mcp: rand(48), setup_at: Date.now() };
   await env.KV.put('cfg', JSON.stringify(saved));
   return setupDone(base, saved);
 }
