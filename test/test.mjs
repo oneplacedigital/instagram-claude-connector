@@ -88,6 +88,13 @@ const tk = JSON.parse((await call('media_upload', { name: 'a.jpg' })).out).uploa
 const up = await (await req(tk, { method: 'POST', body: new Uint8Array([1, 2, 3]) })).json();
 assert.equal((await req(tk, { method: 'POST', body: new Uint8Array([1]) })).status, 404);
 const got = await req(up.url.slice(B.length)); assert.equal(got.headers.get('content-type'), 'image/jpeg'); assert.equal((await got.arrayBuffer()).byteLength, 3);
+// browser upload page + media_upload_result
+const t2 = JSON.parse((await call('media_upload', { name: 'b.png' })).out);
+assert.match(await (await req(`/u/${t2.ticket}`)).text(), /Choose file/);
+assert.ok((await call('media_upload_result', { ticket: t2.ticket })).err, 'not uploaded yet');
+await req(`/u/${t2.ticket}`, { method: 'POST', body: new Uint8Array([9, 9]) });
+const res2 = await call('media_upload_result', { ticket: t2.ticket }); assert.ok(!res2.err, res2.out); assert.match(JSON.parse(res2.out).url, /\/m\/.+b\.png$/);
+assert.match(await (await req(`/u/${t2.ticket}`)).text(), /Already uploaded/);
 
 // 7. token refresh keeps the private link
 const c0 = JSON.parse(env.KV.m.get('cfg').value); c0.refreshed_at = 0; c0.setup_at = 0; env.KV.m.get('cfg').value = JSON.stringify(c0);

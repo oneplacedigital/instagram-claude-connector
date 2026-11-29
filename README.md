@@ -58,7 +58,7 @@ Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best.
 ## Good to know
 
 - **Time zone:** times without a zone are read as India time. Change `TZ_OFFSET_MINUTES` in the worker's settings (for example `0` for UK winter time).
-- **File size:** the built-in media host takes files up to 25 MB and keeps them 30 days. For bigger videos, give Claude a public link to the file instead.
+- **Posting your own photos and videos:** Instagram only accepts files from a public link. Ask Claude to post a photo or video and it gives you a one-time **upload page** link: open it, pick the file, click Upload, then tell Claude "uploaded". Files up to 25 MB, kept 30 days. For bigger videos, give Claude a public link to the file instead.
 - **Token life:** `IGAA` tokens last 60 days and the worker refreshes them every week. `EAA` tokens from Meta's newer setup do not expire.
 - **Not included:** automatic DMs to people who comment a keyword. Meta may require app review before an app can message the public, so it is left out of this simple version.
 - **Story stickers** (polls, links, questions) cannot be added through Instagram's API.
@@ -66,7 +66,7 @@ Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best.
 
 ## Tools Claude gets
 
-`ig_profile` · `ig_media_list` · `ig_media_insights` · `ig_account_insights` · `ig_audience` · `ig_comments` · `ig_reply_comment` · `ig_comment` · `media_upload` · `schedule_post` · `list_scheduled` · `cancel_scheduled` · `ig_publish_now` · `ig_publish_container` · `connector_status`
+`ig_profile` · `ig_media_list` · `ig_media_insights` · `ig_account_insights` · `ig_audience` · `ig_comments` · `ig_reply_comment` · `ig_comment` · `media_upload` · `media_upload_result` · `schedule_post` · `list_scheduled` · `cancel_scheduled` · `ig_publish_now` · `ig_publish_container` · `connector_status`
 
 ## For developers
 

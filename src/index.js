@@ -9,7 +9,8 @@
  * Routes
  *   GET/POST /setup          One-time setup page: paste your Instagram token, get your private Claude link
  *   POST     /mcp/<secret>   MCP server (add this URL in Claude as a custom connector)
- *   POST     /u/<ticket>     One-time file upload link (from the media_upload tool)
+ *   GET      /u/<ticket>     Upload page: the user picks a photo/video in the browser (no curl needed)
+ *   POST     /u/<ticket>     One-time file upload (from the media_upload tool)
  *   GET      /m/<key>        Public media host so Instagram can fetch your images/videos
  *   GET      /               Health check
  */
@@ -18,7 +19,7 @@ const GRAPH = 'https://graph.instagram.com';     // tokens starting with IG (Ins
 const FB_GRAPH = 'https://graph.facebook.com';   // tokens starting with EAA (Unified / Facebook login)
 const VERSION = 'v25.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER = { name: 'instagram-claude-connector', version: '3.2.0' };
+const SERVER = { name: 'instagram-claude-connector', version: '3.3.0' };
 
 // ---------------------------------------------------------------- helpers
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
@@ -104,18 +105,42 @@ async function uploadTicket(env, base, name) {
   if (!type) throw new Error('File name must end with .jpg .jpeg .png .mp4 or .mov');
   const tk = rand(40);
   await env.KV.put(`uptk:${tk}`, JSON.stringify({ name }), { expirationTtl: 3600 });
-  return { upload_url: `${base}/u/${tk}`, method: 'POST', content_type: type, single_use: true, expires_in_minutes: 60, max_mb: 25,
-    how: `curl -sS -X POST -H "Content-Type: ${type}" --data-binary @<local file> "${base}/u/${tk}"  -> returns {"url": "<public link>"}` };
+  return { ticket: tk, upload_page_for_user: `${base}/u/${tk}`, upload_url: `${base}/u/${tk}`, method: 'POST', content_type: type, single_use: true, expires_in_minutes: 60, max_mb: 25,
+    how: `EITHER give the user upload_page_for_user to open in their browser, pick the file and click Upload, then call media_upload_result with this ticket to get the public URL; OR, if you can run commands: curl -sS -X POST -H "Content-Type: ${type}" --data-binary @<local file> "${base}/u/${tk}"  -> returns {"url": "<public link>"}` };
 }
 
 async function uploadRoute(request, env, base, tk) {
-  if (request.method !== 'POST') return new Response('POST only', { status: 405 });
   if (!/^[a-f0-9]{40}$/.test(tk)) return new Response('not found', { status: 404 });
   const rec = JSON.parse((await env.KV.get(`uptk:${tk}`)) || 'null');
+  if (request.method === 'GET') {
+    const done = JSON.parse((await env.KV.get(`upres:${tk}`)) || 'null');
+    if (done) return uploadPage(null, 'Already uploaded. Go back to Claude and say: <b>uploaded</b>.');
+    if (!rec) return uploadPage(null, 'This upload link has expired. Ask Claude for a new one.');
+    return uploadPage(rec.name);
+  }
+  if (request.method !== 'POST') return new Response('GET or POST only', { status: 405 });
   if (!rec) return json({ error: 'Upload link expired or already used. Call media_upload again.' }, 404);
   await env.KV.delete(`uptk:${tk}`);
-  try { return json(await mediaStore(env, base, await request.arrayBuffer(), rec.name)); } catch (e) { return json({ error: e.message }, 400); }
+  try {
+    const out = await mediaStore(env, base, await request.arrayBuffer(), rec.name);
+    await env.KV.put(`upres:${tk}`, JSON.stringify(out), { expirationTtl: 60 * 60 * 24 });
+    return json(out);
+  } catch (e) { await env.KV.put(`uptk:${tk}`, JSON.stringify(rec), { expirationTtl: 3600 }); return json({ error: e.message }, 400); }
 }
+
+// Browser upload page: lets people without curl (e.g. Claude on the web or the phone app) send a local file.
+const uploadPage = (name, msg) => html(`<h1>Upload for Instagram</h1>${msg ? `<div class="card"><p>${msg}</p></div>` : `<p class="muted">Pick the ${/\.(mp4|mov)$/i.test(name) ? 'video' : 'image'} Claude asked for. Max 25 MB. The file gets a private-looking public link for 30 days so Instagram can fetch it.</p>
+<div class="card"><label for="f">Choose file</label><input id="f" type="file" accept="${/\.(mp4|mov)$/i.test(name) ? 'video/mp4,video/quicktime' : 'image/jpeg,image/png'}">
+<button id="b" type="button">Upload</button><p id="s" class="muted"></p></div>
+<script>
+const b=document.getElementById('b'),s=document.getElementById('s');
+b.onclick=async()=>{const f=document.getElementById('f').files[0];if(!f){s.textContent='Choose a file first.';return}
+if(f.size>25*1024*1024){s.textContent='This file is over 25 MB. Compress it and try again.';return}
+b.disabled=true;s.textContent='Uploading...';
+try{const r=await fetch(location.pathname,{method:'POST',headers:{'content-type':f.type||'application/octet-stream'},body:f});const d=await r.json();
+if(!r.ok||d.error){s.textContent='Upload failed: '+(d.error||r.status);b.disabled=false;return}
+s.innerHTML='<span class="ok">Uploaded.</span> Go back to Claude and say: <b>uploaded</b>.';}catch(e){s.textContent='Upload failed: '+e.message;b.disabled=false}};
+</script>`}`);
 
 async function mediaGet(env, key) {
   const { value, metadata } = await env.KV.getWithMetadata(`media:${key}`, { type: 'arrayBuffer' });
@@ -270,9 +295,18 @@ const TOOLS = [
     inputSchema: S({ media_id: str('Media id'), message: str('Comment text') }, ['media_id', 'message']),
     run: (env, a) => ig(env, `${a.media_id}/comments`, { method: 'POST', params: { message: a.message } }) },
 
-  { name: 'media_upload', description: 'Get a one-time upload link (valid 1 hour, max 25 MB) for a local image or video. Upload with: curl -sS -X POST -H "Content-Type: <type>" --data-binary @file "<upload_url>". The reply contains the public URL to use in schedule_post or ig_publish_now. Files are deleted after 30 days.',
+  { name: 'media_upload', description: 'Instagram can only post files from a public link. Use this when the user has a photo or video on their device (or attached in chat). Returns upload_page_for_user: give that link to the user, they open it, pick the file and click Upload; then call media_upload_result with the ticket to get the public URL. If you can run shell commands you may instead upload with curl as shown in "how". Valid 1 hour, max 25 MB, files kept 30 days. A public https link the user already has (e.g. their website image) can be used directly without this.',
     inputSchema: S({ name: str('File name with extension, e.g. reel.mp4 or slide_01.jpg') }, ['name']),
     run: (env, a, ctx) => uploadTicket(env, ctx.base, a.name) },
+
+  { name: 'media_upload_result', description: 'After the user uploaded a file on the upload page from media_upload, get its public URL (for schedule_post or ig_publish_now).',
+    inputSchema: S({ ticket: str('The ticket returned by media_upload') }, ['ticket']),
+    run: async (env, a) => {
+      const r = JSON.parse((await env.KV.get(`upres:${String(a.ticket).trim()}`)) || 'null');
+      if (r) return r;
+      if (await env.KV.get(`uptk:${String(a.ticket).trim()}`)) throw new Error('Not uploaded yet. Ask the user to open the upload page, pick the file and click Upload, then try again.');
+      throw new Error('Unknown or expired ticket. Call media_upload again.');
+    } },
 
   { name: 'schedule_post', description: 'Schedule a reel, image, carousel or story. The worker publishes it by itself at that time. media_urls must be public links (use media_upload for local files). publish_at like 2026-12-01T20:30 is read in the account time zone (India time unless TZ_OFFSET_MINUTES is set). Always confirm caption and time with the user first.',
     inputSchema: S({ type: str('reel | image | carousel | story'), media_urls: arr('Public media URLs in order'), caption: str('Caption'), publish_at: str('When, e.g. 2026-12-01T20:30'),
