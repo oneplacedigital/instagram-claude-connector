@@ -10,7 +10,7 @@
  *   GET/POST /setup          One-time setup page: paste your Instagram token, get your private Claude link
  *   POST     /mcp/<secret>   MCP server (add this URL in Claude as a custom connector)
  *   GET      /u/<ticket>     Upload page: the user picks a photo/video in the browser (no curl needed)
- *   POST     /u/<ticket>     One-time file upload (from the media_upload tool)
+ *   POST     /u/<ticket>     One-time file upload (from the media_upload tool); ?part=&parts=&size= for videos over 25 MB
  *   GET      /m/<key>        Public media host so Instagram can fetch your images/videos
  *   GET      /               Health check
  */
@@ -19,7 +19,7 @@ const GRAPH = 'https://graph.instagram.com';     // tokens starting with IG (Ins
 const FB_GRAPH = 'https://graph.facebook.com';   // tokens starting with EAA (Unified / Facebook login)
 const VERSION = 'v25.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER = { name: 'instagram-claude-connector', version: '3.3.0' };
+const SERVER = { name: 'instagram-claude-connector', version: '3.4.0' };
 
 // ---------------------------------------------------------------- helpers
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
@@ -86,16 +86,22 @@ function container(job) {
 }
 const child = (x) => (isVideo(x) ? { media_type: 'VIDEO', video_url: x, is_carousel_item: true } : { image_url: x, is_carousel_item: true });
 
-// ---------------------------------------------------------------- media host (KV, 25 MB per file)
+// ---------------------------------------------------------------- media host (KV)
+// Files up to 25 MB are stored as one KV value. Bigger videos (up to 300 MB, Meta's reel limit) are uploaded
+// by the browser page in 20 MB parts and stored as parts; /m/<key> streams them back as one file.
 const TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', mp4: 'video/mp4', mov: 'video/quicktime' };
 const MAX_BYTES = 25 * 1024 * 1024;
+const PART_BYTES = 20 * 1024 * 1024;
+const MAX_BIG_BYTES = 300 * 1024 * 1024;
+const BIG_TTL = 60 * 60 * 24 * 14; // big files are kept 14 days to protect the free 1 GB KV storage
 const extOf = (name) => (String(name || '').split('.').pop() || '').toLowerCase();
+const mediaKey = (name) => `${Date.now().toString(36)}-${String(name).replace(/[^\w.-]/g, '_')}`;
 
 async function mediaStore(env, base, buf, name) {
   const type = TYPES[extOf(name)];
   if (!type) throw new Error('File name must end with .jpg .jpeg .png .mp4 or .mov');
-  if (buf.byteLength > MAX_BYTES) throw new Error('Max 25 MB per file on the free host. Compress the video or pass a public URL instead.');
-  const key = `${Date.now().toString(36)}-${String(name).replace(/[^\w.-]/g, '_')}`;
+  if (buf.byteLength > MAX_BYTES) throw new Error('Files over 25 MB must be sent in parts: open the upload page in a browser (it does this automatically).');
+  const key = mediaKey(name);
   await env.KV.put(`media:${key}`, buf, { metadata: { type }, expirationTtl: 60 * 60 * 24 * 30 });
   return { url: `${base}/m/${key}`, bytes: buf.byteLength, type, expires_in_days: 30 };
 }
@@ -105,8 +111,37 @@ async function uploadTicket(env, base, name) {
   if (!type) throw new Error('File name must end with .jpg .jpeg .png .mp4 or .mov');
   const tk = rand(40);
   await env.KV.put(`uptk:${tk}`, JSON.stringify({ name }), { expirationTtl: 3600 });
-  return { ticket: tk, upload_page_for_user: `${base}/u/${tk}`, upload_url: `${base}/u/${tk}`, method: 'POST', content_type: type, single_use: true, expires_in_minutes: 60, max_mb: 25,
-    how: `EITHER give the user upload_page_for_user to open in their browser, pick the file and click Upload, then call media_upload_result with this ticket to get the public URL; OR, if you can run commands: curl -sS -X POST -H "Content-Type: ${type}" --data-binary @<local file> "${base}/u/${tk}"  -> returns {"url": "<public link>"}` };
+  return { ticket: tk, upload_page_for_user: `${base}/u/${tk}`, upload_url: `${base}/u/${tk}`, method: 'POST', content_type: type, single_use: true, expires_in_minutes: 60,
+    max_mb: type.startsWith('video/') ? 300 : 25,
+    how: `EITHER give the user upload_page_for_user to open in their browser, pick the file and click Upload (videos over 25 MB, up to 300 MB, are sent in parts automatically), then call media_upload_result with this ticket to get the public URL; OR, if you can run commands and the file is 25 MB or less: curl -sS -X POST -H "Content-Type: ${type}" --data-binary @<local file> "${base}/u/${tk}"  -> returns {"url": "<public link>"}. For a bigger file with curl: split it into 20 MB parts (split -b 20m) and POST each part in order to "${base}/u/${tk}?part=<0-based index>&parts=<count>&size=<total bytes>"; the last part returns {"url": ...}.` };
+}
+
+// One 20 MB part of a big video. The ticket stays valid until the last part arrives.
+async function uploadPart(request, env, base, tk, rec, q) {
+  const part = Number(q.get('part')), parts = Number(q.get('parts')), size = Number(q.get('size'));
+  const type = TYPES[extOf(rec.name)];
+  if (!type || !type.startsWith('video/')) return json({ error: 'Only .mp4 or .mov videos can be sent in parts. Images must be 25 MB or less.' }, 400);
+  if (![part, parts, size].every(Number.isInteger) || size <= MAX_BYTES || size > MAX_BIG_BYTES)
+    return json({ error: `Videos sent in parts must be over 25 MB and at most ${MAX_BIG_BYTES / 1048576} MB (Instagram's reel limit). Compress the video or give Claude a public link.` }, 400);
+  if (parts !== Math.ceil(size / PART_BYTES) || part < 0 || part >= parts) return json({ error: 'Wrong part numbers. Start the upload again.' }, 400);
+  const buf = await request.arrayBuffer();
+  const want = part < parts - 1 ? PART_BYTES : size - PART_BYTES * (parts - 1);
+  if (buf.byteLength !== want) return json({ error: `Part ${part + 1} should be ${want} bytes but ${buf.byteLength} arrived. Try again.` }, 400);
+  let prog = JSON.parse((await env.KV.get(`upprog:${tk}`)) || 'null');
+  if (prog && (prog.parts !== parts || prog.size !== size)) return json({ error: 'A different file was already being uploaded on this link. Ask Claude for a new upload link.' }, 409);
+  if (!prog) prog = { key: mediaKey(rec.name), parts, size, got: [] };
+  await env.KV.put(`mpart:${prog.key}:${part}`, buf, { expirationTtl: BIG_TTL });
+  if (!prog.got.includes(part)) prog.got.push(part);
+  if (prog.got.length < parts) {
+    await env.KV.put(`upprog:${tk}`, JSON.stringify(prog), { expirationTtl: 3600 });
+    await env.KV.put(`uptk:${tk}`, JSON.stringify(rec), { expirationTtl: 3600 }); // keep the link alive while parts arrive
+    return json({ ok: true, received_part: part + 1, of: parts });
+  }
+  await env.KV.put(`mmeta:${prog.key}`, JSON.stringify({ type, size, parts }), { expirationTtl: BIG_TTL });
+  const out = { url: `${base}/m/${prog.key}`, bytes: size, type, parts, expires_in_days: BIG_TTL / 86400 };
+  await env.KV.put(`upres:${tk}`, JSON.stringify(out), { expirationTtl: 60 * 60 * 24 });
+  await env.KV.delete(`uptk:${tk}`); await env.KV.delete(`upprog:${tk}`);
+  return json(out);
 }
 
 async function uploadRoute(request, env, base, tk) {
@@ -120,6 +155,8 @@ async function uploadRoute(request, env, base, tk) {
   }
   if (request.method !== 'POST') return new Response('GET or POST only', { status: 405 });
   if (!rec) return json({ error: 'Upload link expired or already used. Call media_upload again.' }, 404);
+  const q = new URL(request.url).searchParams;
+  if (q.has('part')) return uploadPart(request, env, base, tk, rec, q);
   await env.KV.delete(`uptk:${tk}`);
   try {
     const out = await mediaStore(env, base, await request.arrayBuffer(), rec.name);
@@ -129,23 +166,60 @@ async function uploadRoute(request, env, base, tk) {
 }
 
 // Browser upload page: lets people without curl (e.g. Claude on the web or the phone app) send a local file.
-const uploadPage = (name, msg) => html(`<h1>Upload for Instagram</h1>${msg ? `<div class="card"><p>${msg}</p></div>` : `<p class="muted">Pick the ${/\.(mp4|mov)$/i.test(name) ? 'video' : 'image'} Claude asked for. Max 25 MB. The file gets a private-looking public link for 30 days so Instagram can fetch it.</p>
-<div class="card"><label for="f">Choose file</label><input id="f" type="file" accept="${/\.(mp4|mov)$/i.test(name) ? 'video/mp4,video/quicktime' : 'image/jpeg,image/png'}">
+const uploadPage = (name, msg) => { const vid = /\.(mp4|mov)$/i.test(name || ''); return html(`<h1>Upload for Instagram</h1>${msg ? `<div class="card"><p>${msg}</p></div>` : `<p class="muted">Pick the ${vid ? 'video' : 'image'} Claude asked for. Max ${vid ? '300 MB (big videos are sent in parts automatically, keep this page open until it says Uploaded)' : '25 MB'}. The file gets a private-looking public link so Instagram can fetch it.</p>
+<div class="card"><label for="f">Choose file</label><input id="f" type="file" accept="${vid ? 'video/mp4,video/quicktime' : 'image/jpeg,image/png'}">
 <button id="b" type="button">Upload</button><p id="s" class="muted"></p></div>
 <script>
+const MB=1024*1024,ONE=25*MB,PART=20*MB,MAX=${vid ? 300 : 25}*MB;
 const b=document.getElementById('b'),s=document.getElementById('s');
+const fail=(m)=>{s.textContent='Upload failed: '+m;b.disabled=false};
+const send=async(url,body,type)=>{for(let t=1;;t++){try{const r=await fetch(url,{method:'POST',headers:{'content-type':type},body});const d=await r.json();
+if(!r.ok||d.error){if(r.status>=500&&t<3)continue;throw new Error(d.error||r.status)}return d}catch(e){if(t>=3||/should be|Wrong part|different file|must be/.test(e.message))throw e}}};
 b.onclick=async()=>{const f=document.getElementById('f').files[0];if(!f){s.textContent='Choose a file first.';return}
-if(f.size>25*1024*1024){s.textContent='This file is over 25 MB. Compress it and try again.';return}
-b.disabled=true;s.textContent='Uploading...';
-try{const r=await fetch(location.pathname,{method:'POST',headers:{'content-type':f.type||'application/octet-stream'},body:f});const d=await r.json();
-if(!r.ok||d.error){s.textContent='Upload failed: '+(d.error||r.status);b.disabled=false;return}
-s.innerHTML='<span class="ok">Uploaded.</span> Go back to Claude and say: <b>uploaded</b>.';}catch(e){s.textContent='Upload failed: '+e.message;b.disabled=false}};
-</script>`}`);
+if(f.size>MAX){s.textContent='This file is over '+(MAX/MB)+' MB. Compress it, or give Claude a public link to it.';return}
+const type=f.type||'application/octet-stream';b.disabled=true;
+try{if(f.size<=ONE){s.textContent='Uploading...';await send(location.pathname,f,type)}
+else{const n=Math.ceil(f.size/PART);for(let i=0;i<n;i++){s.textContent='Uploading part '+(i+1)+' of '+n+' ('+Math.round(i/n*100)+'%)... keep this page open.';
+await send(location.pathname+'?part='+i+'&parts='+n+'&size='+f.size,f.slice(i*PART,Math.min((i+1)*PART,f.size)),'application/octet-stream')}}
+s.innerHTML='<span class="ok">Uploaded.</span> Go back to Claude and say: <b>uploaded</b>.';}catch(e){fail(e.message)}};
+</script>`}`); };
 
-async function mediaGet(env, key) {
+async function mediaGet(request, env, key) {
+  const meta = JSON.parse((await env.KV.get(`mmeta:${key}`)) || 'null');
+  if (meta) return bigMediaGet(request, env, key, meta);
   const { value, metadata } = await env.KV.getWithMetadata(`media:${key}`, { type: 'arrayBuffer' });
   if (!value) return new Response('not found', { status: 404 });
-  return new Response(value, { headers: { 'content-type': (metadata && metadata.type) || 'application/octet-stream', 'cache-control': 'public, max-age=86400' } });
+  return new Response(request.method === 'HEAD' ? null : value, { headers: { 'content-type': (metadata && metadata.type) || 'application/octet-stream', 'cache-control': 'public, max-age=86400' } });
+}
+
+// Streams a file stored in 20 MB parts as one file. Supports HEAD and byte ranges (some fetchers ask for ranges).
+async function bigMediaGet(request, env, key, meta) {
+  let start = 0, end = meta.size - 1, status = 200;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') || '');
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = Number(m[1]); if (m[2]) end = Math.min(Number(m[2]), meta.size - 1); }
+    else start = Math.max(0, meta.size - Number(m[2]));
+    if (start > end || start >= meta.size) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${meta.size}` } });
+    status = 206;
+  }
+  const len = end - start + 1;
+  const headers = { 'content-type': meta.type, 'content-length': String(len), 'accept-ranges': 'bytes', 'cache-control': 'public, max-age=86400' };
+  if (status === 206) headers['content-range'] = `bytes ${start}-${end}/${meta.size}`;
+  if (request.method === 'HEAD') return new Response(null, { status, headers });
+  let i = Math.floor(start / PART_BYTES), pos = start;
+  const src = new ReadableStream({
+    async pull(ctrl) {
+      if (pos > end) { ctrl.close(); return; }
+      const buf = await env.KV.get(`mpart:${key}:${i}`, { type: 'arrayBuffer' });
+      if (!buf) { ctrl.error(new Error(`part ${i} missing`)); return; }
+      const base0 = i * PART_BYTES, from = pos - base0, to = Math.min(end - base0 + 1, buf.byteLength);
+      ctrl.enqueue(new Uint8Array(buf, from, to - from)); pos = base0 + to; i++;
+    },
+  });
+  if (typeof FixedLengthStream === 'function') { // Cloudflare: send a real Content-Length instead of chunked encoding
+    const f = new FixedLengthStream(len); src.pipeTo(f.writable).catch(() => {}); return new Response(f.readable, { status, headers });
+  }
+  return new Response(src, { status, headers });
 }
 
 // ---------------------------------------------------------------- scheduler (cron every 5 minutes)
@@ -295,7 +369,7 @@ const TOOLS = [
     inputSchema: S({ media_id: str('Media id'), message: str('Comment text') }, ['media_id', 'message']),
     run: (env, a) => ig(env, `${a.media_id}/comments`, { method: 'POST', params: { message: a.message } }) },
 
-  { name: 'media_upload', description: 'Instagram can only post files from a public link. Use this when the user has a photo or video on their device (or attached in chat). Returns upload_page_for_user: give that link to the user, they open it, pick the file and click Upload; then call media_upload_result with the ticket to get the public URL. If you can run shell commands you may instead upload with curl as shown in "how". Valid 1 hour, max 25 MB, files kept 30 days. A public https link the user already has (e.g. their website image) can be used directly without this.',
+  { name: 'media_upload', description: 'Instagram can only post files from a public link. Use this when the user has a photo or video on their device (or attached in chat). Returns upload_page_for_user: give that link to the user, they open it, pick the file and click Upload; then call media_upload_result with the ticket to get the public URL. If you can run shell commands you may instead upload with curl as shown in "how". Valid 1 hour. Images up to 25 MB; videos up to 300 MB (the upload page sends big videos in parts by itself). Files up to 25 MB are kept 30 days, bigger videos 14 days. A public https link the user already has (e.g. their website image) can be used directly without this.',
     inputSchema: S({ name: str('File name with extension, e.g. reel.mp4 or slide_01.jpg') }, ['name']),
     run: (env, a, ctx) => uploadTicket(env, ctx.base, a.name) },
 
@@ -479,7 +553,7 @@ export default {
       return mcp(request, env, base);
     }
     if (p.startsWith('/u/')) return uploadRoute(request, env, base, p.slice(3));
-    if (p.startsWith('/m/')) return mediaGet(env, p.slice(3));
+    if (p.startsWith('/m/')) return mediaGet(request, env, p.slice(3));
     if (p === '/') { const c = await cfg(env); return c ? json({ ok: true, service: SERVER.name, version: SERVER.version }) : Response.redirect(`${base}/setup`, 302); }
     return new Response('not found', { status: 404 });
   },

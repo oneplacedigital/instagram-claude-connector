@@ -58,11 +58,15 @@ Then ask in a new chat: *"Show my last 5 Instagram posts and which one did best.
 ## Good to know
 
 - **Time zone:** times without a zone are read as India time. Change `TZ_OFFSET_MINUTES` in the worker's settings (for example `0` for UK winter time).
-- **Posting your own photos and videos:** Instagram only accepts files from a public link. Ask Claude to post a photo or video and it gives you a one-time **upload page** link: open it, pick the file, click Upload, then tell Claude "uploaded". Files up to 25 MB, kept 30 days. For bigger videos, give Claude a public link to the file instead.
+- **Posting your own photos and videos:** Instagram only accepts files from a public link. Ask Claude to post a photo or video and it gives you a one-time **upload page** link: open it, pick the file, click Upload, then tell Claude "uploaded".
+  - **Images:** up to 25 MB, kept 30 days.
+  - **Videos:** up to **300 MB** (Instagram's reel limit). Videos over 25 MB are sent in 20 MB parts automatically: keep the page open until it says **Uploaded**. Big videos are kept 14 days.
+  - Cloudflare's free storage is 1 GB in total, so delete or wait out old big videos if you upload a lot. You can also give Claude a public link to the video instead.
 - **Token life:** `IGAA` tokens last 60 days and the worker refreshes them every week. `EAA` tokens from Meta's newer setup do not expire.
 - **Not included:** automatic DMs to people who comment a keyword. Meta may require app review before an app can message the public, so it is left out of this simple version.
 - **Story stickers** (polls, links, questions) cannot be added through Instagram's API.
-- **Free plan limits:** Cloudflare's free plan is enough for one account's normal posting.
+- **Free plan limits:** Cloudflare's free plan is enough for one account's normal posting (1 GB storage, 1,000 storage writes a day; a 300 MB reel uses about 45).
+- **Updating from an older version:** the Deploy button made your own copy of this repo on GitHub. Open it → `src/index.js` → ✏️ Edit → replace everything with the new [`src/index.js`](src/index.js) → **Commit changes**. Cloudflare redeploys by itself in about a minute. Your token and Claude link stay the same.
 
 ## Tools Claude gets
 
